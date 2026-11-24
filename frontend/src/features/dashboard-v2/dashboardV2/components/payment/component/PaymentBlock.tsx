@@ -144,7 +144,7 @@ export function PaymentBlock({ activeGroupName, targetLevel, targetLevelName, cy
     targetLevel,
   );
 
-  if (isFullPackagePaid) {
+  if (!isRenewalCycle && isFullPackagePaid) {
     return (
       <PaymentSummary
         subtitle={`${getShortPaymentTypeLabel('FULL_PACKAGE')} оплачена`}
