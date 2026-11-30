@@ -1,23 +1,23 @@
 // src/utils/getCycleSupervisionTotals.ts
 import { prisma } from '../lib/prisma';
-import { PracticeLevel, TargetLevel, CycleType, SupervisionAdminCorrectionKind } from '@prisma/client';
+import { createHash } from 'node:crypto';
+import { PracticeLevel, TargetLevel, CycleType, Prisma, SupervisionAdminCorrectionKind } from '@prisma/client';
 import {
-  calcAutoSupervisionHours,
-  calcAutoRenewalSupervisionHours,
-} from './supervisionRequirements';
-import { targetLevelToGroupName as mapTargetLevel } from '../domain/levels';
+  getCycleSupervisionRequirements,
+  getPracticeSupervisionAllowance,
+  getDistributionTotal,
+} from '../domain/supervision/cycleSupervision';
 import { aggregatePracticeBreakdown } from '../domain/supervision/practiceBreakdown';
 import {
   resolveCumulativePracticeBalance,
   resolveCumulativePracticeDistribution,
 } from '../domain/supervision/practiceBalance';
 
-type RuTargetLevel = 'Инструктор' | 'Куратор' | 'Супервизор';
-
 export async function getCycleSupervisionTotals(
   cycleId: string,
   targetLevel: TargetLevel,
-  extraConfirmedPracticeHours = 0
+  extraConfirmedPracticeHours = 0,
+  db: Prisma.TransactionClient = prisma,
 ) {
   const practiceTypes = [
     PracticeLevel.PRACTICE,
@@ -32,12 +32,13 @@ export async function getCycleSupervisionTotals(
     adminCorrection,
     confirmedDistributionRecords,
     pendingDistributionRecords,
+    legacyDistribution,
   ] = await Promise.all([
-    prisma.certificationCycle.findUnique({
+    db.certificationCycle.findUnique({
       where: { id: cycleId },
-      select: { type: true },
+      select: { type: true, separateCuratorSupervisionCredit: true },
     }),
-    prisma.supervisionHour.groupBy({
+    db.supervisionHour.groupBy({
       by: ['type'],
       where: {
         status: 'CONFIRMED',
@@ -46,7 +47,7 @@ export async function getCycleSupervisionTotals(
       },
       _sum: { value: true },
     }),
-    prisma.supervisionHour.groupBy({
+    db.supervisionHour.groupBy({
       by: ['type'],
       where: {
         status: 'UNCONFIRMED',
@@ -55,7 +56,7 @@ export async function getCycleSupervisionTotals(
       },
       _sum: { value: true },
     }),
-    prisma.supervisionAdminCorrection.findUnique({
+    db.supervisionAdminCorrection.findUnique({
       where: {
         cycleId_kind: {
           cycleId,
@@ -73,7 +74,7 @@ export async function getCycleSupervisionTotals(
         updatedAt: true,
       },
     }),
-    prisma.supervisionRecord.findMany({
+    db.supervisionRecord.findMany({
       where: {
         cycleId,
         hours: {
@@ -98,7 +99,7 @@ export async function getCycleSupervisionTotals(
         },
       },
     }),
-    prisma.supervisionRecord.findMany({
+    db.supervisionRecord.findMany({
       where: {
         cycleId,
         hours: {
@@ -116,12 +117,13 @@ export async function getCycleSupervisionTotals(
         draftNonObservingGroup: true,
       },
     }),
+    db.supervisionDistribution.findUnique({ where: { cycleId } }),
   ]);
 
   const confirmedBreakdown = aggregatePracticeBreakdown(confirmed);
   const pendingBreakdown = aggregatePracticeBreakdown(pending);
   const confirmedRowsAfterCorrection = adminCorrection
-    ? await prisma.supervisionHour.groupBy({
+    ? await db.supervisionHour.groupBy({
           by: ['type'],
           where: {
             status: 'CONFIRMED',
@@ -157,48 +159,54 @@ export async function getCycleSupervisionTotals(
       )
     : confirmedDistributionRecords;
   const addedDistribution = sumDistribution(effectiveDistributionRecords);
-  const practiceDistributionConfirmed = resolveCumulativePracticeDistribution({
-    correction: adminCorrection,
+  const editableDistribution = resolveCumulativePracticeDistribution({
+    correction: adminCorrection ?? legacyDistribution,
     added: addedDistribution,
   });
   const practiceDistributionPending = sumDistribution(pendingDistributionRecords);
-  const correctionSupervision = adminCorrection
-    ? round2(
-        practiceDistributionConfirmed.directIndividual +
-          practiceDistributionConfirmed.directGroup +
-          practiceDistributionConfirmed.nonObservingIndividual +
-          practiceDistributionConfirmed.nonObservingGroup,
-      )
-    : null;
 
   const practiceConfirmed = practiceConfirmedRaw + extraConfirmedPracticeHours;
   const practiceTotalWithPending = practiceConfirmed + practicePending;
 
-  const groupName = mapTargetLevel(targetLevel);
-  const isRenewal = cycle?.type === CycleType.RENEWAL;
-
-  const calcSupervision = (practiceHours: number) =>
-    isRenewal
-      ? calcAutoRenewalSupervisionHours({
-          groupName,
-          practiceHours,
-        })
-      : calcAutoSupervisionHours({
-          groupName,
-          practiceHours,
-        });
-
-  const supervisionConfirmed =
-    correctionSupervision == null
-      ? calcSupervision(practiceConfirmed)
-      : Math.max(correctionSupervision, calcSupervision(practiceConfirmed));
-
-  const supervisionTotalWithPending = calcSupervision(practiceTotalWithPending);
-
-  const supervisionPending = Math.max(
-    0,
-    supervisionTotalWithPending - supervisionConfirmed
+  const requirements = getCycleSupervisionRequirements(
+    targetLevel, cycle?.type ?? CycleType.CERTIFICATION,
   );
+  const allowance = (practice: number) => getPracticeSupervisionAllowance({
+    practice,
+    bonusPractice: extraConfirmedPracticeHours,
+    separateCredit: cycle?.separateCuratorSupervisionCredit ?? false,
+    requirements,
+  });
+  const confirmedAllowance = allowance(practiceConfirmedRaw);
+  const practiceDistributionConfirmed = {
+    ...editableDistribution,
+    nonObservingIndividual: round2(
+      editableDistribution.nonObservingIndividual + confirmedAllowance.credited,
+    ),
+  };
+  const supervisionConfirmed = confirmedAllowance.total;
+  const supervisionTotalWithPending = allowance(practiceConfirmedRaw + practicePending).total;
+
+  const supervisionPending = Math.max(0, round2(supervisionTotalWithPending - supervisionConfirmed));
+  const distributedTotal = getDistributionTotal(practiceDistributionConfirmed);
+  const supervisionBreakdown = {
+    total: supervisionConfirmed,
+    ...practiceDistributionConfirmed,
+    direct: round2(practiceDistributionConfirmed.directIndividual + practiceDistributionConfirmed.directGroup),
+    nonObserving: round2(practiceDistributionConfirmed.nonObservingIndividual + practiceDistributionConfirmed.nonObservingGroup),
+    distributedTotal,
+    remaining: Math.max(0, round2(supervisionConfirmed - distributedTotal)),
+    excess: Math.max(0, round2(distributedTotal - supervisionConfirmed)),
+    credited: confirmedAllowance.credited,
+  };
+  const correctionRevision = createHash('sha256').update(JSON.stringify([
+    cycleId,
+    effectiveRawBalance,
+    editableDistribution,
+    confirmedAllowance.credited,
+    requirements,
+    adminCorrection?.updatedAt,
+  ])).digest('hex');
 
   return {
     practiceConfirmedRaw,
@@ -217,6 +225,14 @@ export async function getCycleSupervisionTotals(
     supervisionPending,
     supervisionTotalWithPending,
     practiceDistributionConfirmed,
+    supervisionBreakdown,
+    editableDistribution,
+    confirmedRecordDistribution: addedDistribution,
+    creditedSupervision: confirmedAllowance.credited,
+    correctionRevision,
+    requirements,
+    confirmedBreakdown,
+    pendingBreakdown,
     practiceDistributionPending,
     adminCorrection,
   };

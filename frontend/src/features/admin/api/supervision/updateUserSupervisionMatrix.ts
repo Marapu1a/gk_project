@@ -8,6 +8,7 @@ export type UpdateUserSupervisionMatrixBody = {
   value: number;
 } | {
   mode: 'PRACTICE';
+  correctionRevision?: string;
   implementing: number;
   programming: number;
   distribution: {

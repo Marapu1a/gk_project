@@ -1,6 +1,7 @@
 // src/handlers/supervision/upsertSupervisionDistributionHandler.ts
 import { FastifyRequest, FastifyReply } from 'fastify';
 import { CycleStatus } from '@prisma/client';
+import { getDistributionTotal } from '../../domain/supervision/cycleSupervision';
 import { prisma } from '../../lib/prisma';
 import {
   supervisionDistributionSchema,
@@ -46,48 +47,40 @@ export async function upsertSupervisionDistributionHandler(
 
   const { value: bonusPractice } = await getSupervisorBonusPracticeHours(userId, activeCycle);
 
-  const cycleTotals = await getCycleSupervisionTotals(
-    activeCycle.id,
-    activeCycle.targetLevel,
-    bonusPractice
-  );
-
   const payload = normalize(parsed.data);
-  const distributedTotal =
-    payload.directIndividual +
-    payload.directGroup +
-    payload.nonObservingIndividual +
-    payload.nonObservingGroup;
-
-  const availableSupervision = cycleTotals.supervisionConfirmed;
-
-  if (!isSameFloat(distributedTotal, availableSupervision)) {
-    return reply.code(400).send({
-      error: 'INVALID_DISTRIBUTION_SUM',
-      message: 'Сумма распределения должна быть равна доступной супервизии',
-      details: {
-        availableSupervision,
-        distributedTotal,
-        difference: round2(distributedTotal - availableSupervision),
-      },
+  const distributedTotal = getDistributionTotal(payload);
+  const result = await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${activeCycle.id}))`;
+    const cycle = await tx.certificationCycle.findUnique({
+      where: { id: activeCycle.id },
+      select: { status: true },
     });
-  }
+    if (cycle?.status !== CycleStatus.ACTIVE) return { error: 'NO_ACTIVE_CYCLE' } as const;
 
-  const distribution = await prisma.supervisionDistribution.upsert({
-    where: {
-      cycleId: activeCycle.id,
-    },
-    update: payload,
-    create: {
-      cycleId: activeCycle.id,
-      ...payload,
-    },
+    const totals = await getCycleSupervisionTotals(
+      activeCycle.id, activeCycle.targetLevel, bonusPractice, tx,
+    );
+    if (totals.adminCorrection) return { error: 'DISTRIBUTION_MANAGED_BY_ADMIN' } as const;
+    const availableSupervision = Math.max(0, round2(
+      totals.supervisionConfirmed - totals.creditedSupervision -
+        getDistributionTotal(totals.confirmedRecordDistribution),
+    ));
+    if (Math.abs(distributedTotal - availableSupervision) >= 0.01) {
+      return {
+        error: 'INVALID_DISTRIBUTION_SUM',
+        details: { availableSupervision, distributedTotal, difference: round2(distributedTotal - availableSupervision) },
+      } as const;
+    }
+
+    const distribution = await tx.supervisionDistribution.upsert({
+      where: { cycleId: activeCycle.id },
+      update: payload,
+      create: { cycleId: activeCycle.id, ...payload },
+    });
+    return { success: true, distribution } as const;
   });
 
-  return reply.send({
-    success: true,
-    distribution,
-  });
+  return 'error' in result ? reply.code(400).send(result) : reply.send(result);
 }
 
 function normalize(data: SupervisionDistributionInput): SupervisionDistributionInput {
@@ -101,8 +94,4 @@ function normalize(data: SupervisionDistributionInput): SupervisionDistributionI
 
 function round2(value: number) {
   return Math.round(value * 100) / 100;
-}
-
-function isSameFloat(a: number, b: number, epsilon = 0.01) {
-  return Math.abs(a - b) < epsilon;
 }

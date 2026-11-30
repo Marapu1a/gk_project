@@ -255,6 +255,12 @@ export function CandidateHoursOverviewCard({
           </div>
         </div>
       </div>
+      {(summary.supervisionBreakdown.credited ?? 0) > 0 ? (
+        <p className="mt-4 dashboard-v2-caption text-[#6B7894]">
+          В итог включено {formatNumber(summary.supervisionBreakdown.credited)} ч. супервизии
+          с уровня «Куратор».
+        </p>
+      ) : null}
     </section>
   );
 }

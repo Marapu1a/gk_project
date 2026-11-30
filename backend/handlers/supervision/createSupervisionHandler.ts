@@ -6,32 +6,27 @@ import {
   RecordStatus,
   PracticeLevel,
   CycleStatus,
-  CycleType,
   NotificationType,
   ReviewerCandidateKind,
   ReviewerCandidateStatus,
   SupervisionAdminCorrectionKind,
-  TargetLevel,
 } from '@prisma/client';
 import { createNotification } from '../../utils/notifications';
 import {
-  calcAutoRenewalSupervisionHours,
-  calcAutoSupervisionHours,
-  renewalSupervisionRequirementsByGroup,
-  supervisionRequirementsByGroup,
-} from '../../utils/supervisionRequirements';
-import { targetLevelToGroupName as mapTargetLevel } from '../../domain/levels';
+  calculateCycleSupervision,
+  getCycleSupervisionRequirements,
+  getDistributionTotal,
+} from '../../domain/supervision/cycleSupervision';
+import { getCycleSupervisionTotals } from '../../utils/getCycleSupervisionTotals';
 import { getSupervisorBonusPracticeHours } from '../../utils/getSupervisorBonusPracticeHours';
 import { splitLegacyPractice } from '../../domain/supervision/legacyPracticeRequest';
-import {
-  getCumulativePracticeBalanceError,
-  resolveCumulativePracticeBalance,
-} from '../../domain/supervision/practiceBalance';
+import { getCumulativePracticeBalanceError } from '../../domain/supervision/practiceBalance';
 import { aggregatePracticeBreakdown } from '../../domain/supervision/practiceBreakdown';
 import { reportOperationalFailure } from '../../lib/errorMonitoring';
 import {
   getDistributionPracticeLinkError,
   getSupervisionDistributionError,
+  roundDistributionHours,
 } from '../../domain/supervision/distributionRules';
 
 const PRACTICE_REVIEWER_REQUIRED_MESSAGE =
@@ -51,13 +46,6 @@ class SupervisionHoursLimitError extends Error {
   ) {
     super(message);
   }
-}
-
-function getRequirements(activeCycle: { targetLevel: TargetLevel; type: CycleType }) {
-  const groupName = mapTargetLevel(activeCycle.targetLevel);
-  return activeCycle.type === CycleType.RENEWAL
-    ? renewalSupervisionRequirementsByGroup[groupName]
-    : supervisionRequirementsByGroup[groupName];
 }
 
 export async function createSupervisionHandler(req: FastifyRequest, reply: FastifyReply) {
@@ -259,7 +247,7 @@ export async function createSupervisionHandler(req: FastifyRequest, reply: Fasti
     }
   }
 
-  const requirements = getRequirements(activeCycle);
+  const requirements = getCycleSupervisionRequirements(activeCycle.targetLevel, activeCycle.type);
   const incomingTotal = normalized.reduce((sum, entry) => sum + entry.value, 0);
   const bonusPractice = isAuthorSimpleSupervisor
     ? 0
@@ -316,105 +304,14 @@ export async function createSupervisionHandler(req: FastifyRequest, reply: Fasti
           );
         }
       } else {
-        const practiceTypes = [
-          PracticeLevel.PRACTICE,
-          PracticeLevel.IMPLEMENTING,
-          PracticeLevel.PROGRAMMING,
-        ];
-        const [confirmed, pending, correction, legacyDistribution, distributionRecords] =
-          await Promise.all([
-          tx.supervisionHour.groupBy({
-            by: ['type'],
-            where: {
-              record: { userId, cycleId: activeCycle.id },
-              type: { in: practiceTypes },
-              status: RecordStatus.CONFIRMED,
-            },
-            _sum: { value: true },
-          }),
-          tx.supervisionHour.groupBy({
-            by: ['type'],
-            where: {
-              record: { userId, cycleId: activeCycle.id },
-              type: { in: practiceTypes },
-              status: RecordStatus.UNCONFIRMED,
-            },
-            _sum: { value: true },
-          }),
-          tx.supervisionAdminCorrection.findUnique({
-            where: {
-              cycleId_kind: {
-                cycleId: activeCycle.id,
-                kind: SupervisionAdminCorrectionKind.PRACTICE,
-              },
-            },
-            select: {
-              implementing: true,
-              programming: true,
-              directIndividual: true,
-              directGroup: true,
-              nonObservingIndividual: true,
-              nonObservingGroup: true,
-              updatedAt: true,
-            },
-          }),
-          tx.supervisionDistribution.findUnique({
-            where: { cycleId: activeCycle.id },
-            select: {
-              directIndividual: true,
-              directGroup: true,
-              nonObservingIndividual: true,
-              nonObservingGroup: true,
-            },
-          }),
-          tx.supervisionRecord.findMany({
-            where: {
-              userId,
-              cycleId: activeCycle.id,
-              hours: { some: { type: { in: practiceTypes } } },
-            },
-            select: {
-              draftDirectIndividual: true,
-              draftDirectGroup: true,
-              draftNonObservingIndividual: true,
-              draftNonObservingGroup: true,
-              hours: {
-                where: { type: { in: practiceTypes } },
-                select: { status: true, reviewedAt: true },
-              },
-            },
-          }),
-        ]);
-        const confirmedBreakdown = aggregatePracticeBreakdown(confirmed);
-        const pendingBreakdown = aggregatePracticeBreakdown(pending);
-        const confirmedRowsAfterCorrection = correction
-          ? await tx.supervisionHour.groupBy({
-                by: ['type'],
-                where: {
-                  record: { userId, cycleId: activeCycle.id },
-                  type: { in: practiceTypes },
-                  status: RecordStatus.CONFIRMED,
-                  reviewedAt: { gt: correction.updatedAt },
-                },
-                _sum: { value: true },
-              })
-          : null;
-        const confirmedAfterCorrection = confirmedRowsAfterCorrection
-          ? aggregatePracticeBreakdown(confirmedRowsAfterCorrection)
-          : confirmedBreakdown;
-        const currentBalance = resolveCumulativePracticeBalance({
-          confirmed: confirmedAfterCorrection,
-          pending: pendingBreakdown,
-          correction,
-          neutralBonus: bonusPractice,
-        });
-        const confirmedPractice = correction
-          ? correction.implementing +
-            correction.programming +
-            confirmedAfterCorrection.implementing +
-            confirmedAfterCorrection.programming
-          : confirmedBreakdown.total;
-        const current = confirmedPractice + bonusPractice + pendingBreakdown.total;
+        const totals = await getCycleSupervisionTotals(
+          activeCycle.id, activeCycle.targetLevel, bonusPractice, tx,
+        );
+        const currentBalance = {
+          implementing: totals.practiceImplementingConfirmed + totals.practiceImplementingPending,
+          programming: totals.practiceProgrammingConfirmed + totals.practiceProgrammingPending,
+        };
+        const current = totals.practiceTotalWithPending;
         const remaining = Math.max(0, (requirements?.practice ?? 0) - current);
         if (incomingTotal > remaining) {
           throw new SupervisionHoursLimitError(
@@ -424,60 +321,16 @@ export async function createSupervisionHandler(req: FastifyRequest, reply: Fasti
         }
 
         if (draftDistribution && requirements?.practice && requirements.supervision > 0) {
-          const baseDistribution = distributionRecords.reduce(
-            (sum, record) => {
-              const isConfirmed =
-                record.hours.length > 0 &&
-                record.hours.every((hour) => hour.status === RecordStatus.CONFIRMED);
-              const isPending =
-                record.hours.length > 0 &&
-                record.hours.every((hour) => hour.status === RecordStatus.UNCONFIRMED);
-              const isEffectiveConfirmed =
-                isConfirmed &&
-                (!correction ||
-                  record.hours.some(
-                    (hour) => hour.reviewedAt != null && hour.reviewedAt > correction.updatedAt,
-                  ));
-              if (!isPending && !isEffectiveConfirmed) return sum;
-
-              return {
-                directIndividual: sum.directIndividual + (record.draftDirectIndividual ?? 0),
-                directGroup: sum.directGroup + (record.draftDirectGroup ?? 0),
-                nonObservingIndividual:
-                  sum.nonObservingIndividual + (record.draftNonObservingIndividual ?? 0),
-                nonObservingGroup:
-                  sum.nonObservingGroup + (record.draftNonObservingGroup ?? 0),
-              };
-            },
-            correction
-              ? {
-                  directIndividual: correction.directIndividual,
-                  directGroup: correction.directGroup,
-                  nonObservingIndividual: correction.nonObservingIndividual,
-                  nonObservingGroup: correction.nonObservingGroup,
-                }
-              : {
-                  directIndividual: legacyDistribution?.directIndividual ?? 0,
-                  directGroup: legacyDistribution?.directGroup ?? 0,
-                  nonObservingIndividual: legacyDistribution?.nonObservingIndividual ?? 0,
-                  nonObservingGroup: legacyDistribution?.nonObservingGroup ?? 0,
-                },
+          const confirmed = totals.practiceDistributionConfirmed;
+          const pending = totals.practiceDistributionPending;
+          const baseDistributedSupervision = roundDistributionHours(
+            getDistributionTotal(confirmed) + getDistributionTotal(pending),
           );
-          const calculateSupervision = (practiceHours: number) => {
-            const calculated =
-              activeCycle.type === CycleType.RENEWAL
-                ? calcAutoRenewalSupervisionHours({ groupName: mapTargetLevel(activeCycle.targetLevel), practiceHours })
-                : calcAutoSupervisionHours({ groupName: mapTargetLevel(activeCycle.targetLevel), practiceHours });
-            return Math.min(calculated, requirements.supervision);
-          };
-          const baseDistributedSupervision =
-            baseDistribution.directIndividual +
-            baseDistribution.directGroup +
-            baseDistribution.nonObservingIndividual +
-            baseDistribution.nonObservingGroup;
           const expectedIncomingSupervision = Math.max(
             0,
-            calculateSupervision(current + incomingTotal) - baseDistributedSupervision,
+            roundDistributionHours(
+              calculateCycleSupervision(current + incomingTotal, requirements) - baseDistributedSupervision,
+            ),
           );
           const distributionTotal =
             draftDistribution.directIndividual +
@@ -488,7 +341,8 @@ export async function createSupervisionHandler(req: FastifyRequest, reply: Fasti
             expectedSupervision: expectedIncomingSupervision,
             distribution: draftDistribution,
             baseSupervision: baseDistributedSupervision,
-            baseGroup: baseDistribution.directGroup + baseDistribution.nonObservingGroup,
+            baseGroup: confirmed.directGroup + confirmed.nonObservingGroup +
+              pending.directGroup + pending.nonObservingGroup,
           });
           if (distributionError || Math.abs(distributionTotal - expectedIncomingSupervision) >= 0.01) {
             throw new SupervisionHoursLimitError(

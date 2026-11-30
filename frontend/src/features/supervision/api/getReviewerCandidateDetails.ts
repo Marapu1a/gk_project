@@ -133,6 +133,8 @@ export type ReviewerCandidateDetailsResponse = {
     };
     supervisionBreakdown: {
       total: number;
+      credited?: number;
+      excess?: number;
       direct: number;
       nonObserving: number;
       directIndividual: number;

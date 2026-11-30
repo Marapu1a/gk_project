@@ -20,11 +20,6 @@ import {
   type CEUSummary,
   type GroupName,
 } from '../../utils/ceuRequirements';
-import {
-  renewalSupervisionRequirementsByGroup,
-  supervisionRequirementsByGroup,
-  type SupervisionRequirement,
-} from '../../utils/supervisionRequirements';
 import { resolveDocumentReviewRequestStatus } from '../documentReviewAdmin/documentReviewFileStatusUtils';
 import { separateLegacyPracticeFromBalance } from '../../domain/supervision/practiceBreakdown';
 import { getCycleMentorshipTotal } from '../../utils/getCycleMentorshipTotal';
@@ -198,44 +193,6 @@ function aggregatePracticeBreakdown(rows: Array<{ type: PracticeLevel; value: nu
   };
 }
 
-function aggregateDistribution(
-  records: Array<{
-    draftDirectIndividual: number | null;
-    draftDirectGroup: number | null;
-    draftNonObservingIndividual: number | null;
-    draftNonObservingGroup: number | null;
-  }>,
-  supervisionTotal: number,
-) {
-  const directIndividual = round2(
-    records.reduce((sum, record) => sum + (record.draftDirectIndividual ?? 0), 0),
-  );
-  const directGroup = round2(
-    records.reduce((sum, record) => sum + (record.draftDirectGroup ?? 0), 0),
-  );
-  const nonObservingIndividual = round2(
-    records.reduce((sum, record) => sum + (record.draftNonObservingIndividual ?? 0), 0),
-  );
-  const nonObservingGroup = round2(
-    records.reduce((sum, record) => sum + (record.draftNonObservingGroup ?? 0), 0),
-  );
-  const direct = round2(directIndividual + directGroup);
-  const nonObserving = round2(nonObservingIndividual + nonObservingGroup);
-  const distributedTotal = round2(direct + nonObserving);
-
-  return {
-    total: supervisionTotal,
-    direct,
-    nonObserving,
-    directIndividual,
-    directGroup,
-    nonObservingIndividual,
-    nonObservingGroup,
-    distributedTotal,
-    remaining: round2(Math.max(0, supervisionTotal - distributedTotal)),
-  };
-}
-
 function serializeRequest(record: {
   id: string;
   source: 'CURRENT' | 'LEGACY_VERSION';
@@ -325,16 +282,6 @@ function resolveCeuRequirement(params: {
     (primaryGroupName ? getNextGroupName(primaryGroupName) : null);
 
   return (targetGroupName && ceuRequirementsByGroup[targetGroupName as GroupName]) || null;
-}
-
-function resolveSupervisionRequirement(activeCycle: {
-  type: CycleType;
-  targetLevel: TargetLevel;
-}): SupervisionRequirement | null {
-  const groupName = targetLevelToGroupName(activeCycle.targetLevel);
-  return activeCycle.type === CycleType.RENEWAL
-    ? renewalSupervisionRequirementsByGroup[groupName] ?? null
-    : supervisionRequirementsByGroup[groupName] ?? null;
 }
 
 export async function getReviewerCandidateDetailsHandler(
@@ -567,7 +514,6 @@ export async function getReviewerCandidateDetailsHandler(
     confirmedCeu,
     spentCeu,
     confirmedPracticeHours,
-    legacyDistribution,
     documentReviewRequest,
     platformCertificate,
   ] = await Promise.all([
@@ -586,15 +532,6 @@ export async function getReviewerCandidateDetailsHandler(
         record: { cycleId: activeCycle.id },
       },
       select: { type: true, value: true },
-    }),
-    prisma.supervisionDistribution.findUnique({
-      where: { cycleId: activeCycle.id },
-      select: {
-        directIndividual: true,
-        directGroup: true,
-        nonObservingIndividual: true,
-        nonObservingGroup: true,
-      },
     }),
     prisma.documentReviewRequest.findFirst({
       where: { userId: candidateId, cycleId: activeCycle.id },
@@ -629,7 +566,7 @@ export async function getReviewerCandidateDetailsHandler(
     primaryGroupName: primaryGroup?.name ?? null,
   });
 
-  const supervisionRequired = resolveSupervisionRequirement(activeCycle);
+  const supervisionRequired = supervisionTotals.requirements;
   const mentorRequired = supervisionRequired?.supervisor ?? 0;
   const mentorTotal = mentorshipTotals.confirmed;
   const mentorPending = mentorshipTotals.pending;
@@ -642,19 +579,6 @@ export async function getReviewerCandidateDetailsHandler(
     programming: supervisionTotals.practiceProgrammingConfirmedRaw,
     legacy: confirmedLegacyPractice,
   });
-  const recordDistribution = supervisionTotals.practiceDistributionConfirmed;
-  const effectiveDistribution = supervisionTotals.adminCorrection
-    ? recordDistribution
-    : {
-        directIndividual:
-          recordDistribution.directIndividual + (legacyDistribution?.directIndividual ?? 0),
-        directGroup: recordDistribution.directGroup + (legacyDistribution?.directGroup ?? 0),
-        nonObservingIndividual:
-          recordDistribution.nonObservingIndividual +
-          (legacyDistribution?.nonObservingIndividual ?? 0),
-        nonObservingGroup:
-          recordDistribution.nonObservingGroup + (legacyDistribution?.nonObservingGroup ?? 0),
-      };
   const documentReviewStatus = documentReviewRequest
     ? resolveDocumentReviewRequestStatus(documentReviewRequest)
     : null;
@@ -702,17 +626,7 @@ export async function getReviewerCandidateDetailsHandler(
         programming: confirmedModernPractice.programming,
         bonus: bonusPractice,
       },
-      supervisionBreakdown: aggregateDistribution(
-        [
-          {
-            draftDirectIndividual: effectiveDistribution.directIndividual,
-            draftDirectGroup: effectiveDistribution.directGroup,
-            draftNonObservingIndividual: effectiveDistribution.nonObservingIndividual,
-            draftNonObservingGroup: effectiveDistribution.nonObservingGroup,
-          },
-        ],
-        supervisionTotals.supervisionConfirmed,
-      ),
+      supervisionBreakdown: supervisionTotals.supervisionBreakdown,
       mentor: mentorRequired > 0
         ? {
             total: mentorTotal,

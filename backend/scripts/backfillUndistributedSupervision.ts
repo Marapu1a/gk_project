@@ -205,7 +205,7 @@ async function buildPlan(): Promise<BackfillScan> {
       confirmedDistributionRecords(cycle.id),
     ]);
     const confirmedDistribution = distributionFromNullable(
-      totals.practiceDistributionConfirmed,
+      totals.confirmedRecordDistribution,
     );
     if (totals.adminCorrection) {
       skippedAdminCorrections.push({
@@ -216,7 +216,7 @@ async function buildPlan(): Promise<BackfillScan> {
       continue;
     }
     const allocation = planUndistributedSupervisionAllocation({
-      calculatedSupervision: totals.supervisionConfirmed,
+      calculatedSupervision: totals.supervisionConfirmed - totals.creditedSupervision,
       confirmedRecordDistribution: confirmedDistribution,
       legacyDistribution: distributionFromNullable(legacyDistribution),
       hasAdminCorrection: totals.adminCorrection !== null,

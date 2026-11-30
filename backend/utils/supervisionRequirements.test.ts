@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { getCycleSupervisionRequirements, getPracticeSupervisionAllowance } from '../domain/supervision/cycleSupervision';
 import test from 'node:test';
 import {
   calcAutoRenewalSupervisionHours,
@@ -51,4 +52,13 @@ test('accepts only tenths in a new supervision distribution', () => {
     }).success,
     false,
   );
+});
+test('keeps transferred hours outside the editable allowance and applies the cycle limit once', () => {
+  const requirements = getCycleSupervisionRequirements('SUPERVISOR', 'CERTIFICATION');
+  const calculate = (practice: number, separateCredit: boolean) =>
+    getPracticeSupervisionAllowance({ practice, bonusPractice: 500, separateCredit, requirements });
+
+  assert.deepEqual(calculate(440, true), { total: 47, credited: 25, editable: 22 });
+  assert.deepEqual(calculate(1200, true), { total: 75, credited: 25, editable: 50 });
+  assert.deepEqual(calculate(440, false), { total: 47, credited: 0, editable: 47 });
 });

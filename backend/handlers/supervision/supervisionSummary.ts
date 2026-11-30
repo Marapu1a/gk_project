@@ -2,15 +2,10 @@
 import { FastifyRequest, FastifyReply } from 'fastify';
 import { prisma } from '../../lib/prisma';
 import {
-  PracticeLevel,
   CycleStatus,
   TargetLevel,
   CycleType,
 } from '@prisma/client';
-import {
-  supervisionRequirementsByGroup,
-  renewalSupervisionRequirementsByGroup,
-} from '../../utils/supervisionRequirements';
 import { getCycleSupervisionTotals } from '../../utils/getCycleSupervisionTotals';
 import { getSupervisorBonusPracticeHours } from '../../utils/getSupervisorBonusPracticeHours';
 import { separateLegacyPracticeFromBalance } from '../../domain/supervision/practiceBreakdown';
@@ -56,14 +51,6 @@ type SupervisionBreakdown = {
   remaining: number;
 };
 
-type PracticeAgg = {
-  legacy: number;
-  implementing: number;
-  programming: number;
-  supervisor: number;
-};
-
-import { targetLevelToGroupName } from '../../domain/levels';
 
 export async function supervisionSummaryHandler(req: FastifyRequest, reply: FastifyReply) {
   const { user } = req as any;
@@ -103,89 +90,14 @@ export async function supervisionSummaryHandler(req: FastifyRequest, reply: Fast
   const groups = dbUser.groups.map((g) => g.group).sort((a, b) => b.rank - a.rank);
   const current = groups[0]?.name;
 
-  if (!current) {
-    return reply.send({
-      required: null,
-      percent: null,
-      usable: emptyTotals(),
-      pending: emptyTotals(),
-      mentor: null,
-      bonus: null,
-      distribution: null,
-      pendingDistribution: emptyDistribution(),
-      practiceBreakdown: emptyPracticeBreakdown(),
-      pendingPracticeBreakdown: emptyPendingPracticeBreakdown(),
-      supervisionBreakdown: emptySupervisionBreakdown(),
-    });
-  }
-
-  const targetRu = targetLevelToGroupName(activeCycle.targetLevel);
   const isRenewal = activeCycle.type === CycleType.RENEWAL;
   const isExperiencedSupervisor = current === 'Опытный Супервизор';
 
   // Experienced supervisors have no hour requirements for certification or renewal —
   // consistent with the same bypass in buildExamReadiness.
-  const reqSet = isExperiencedSupervisor
-    ? null
-    : isRenewal
-      ? renewalSupervisionRequirementsByGroup[targetRu] ?? null
-      : supervisionRequirementsByGroup[targetRu] ?? null;
-
   const shouldShowMentor = !isExperiencedSupervisor && (isRenewal
     ? activeCycle.targetLevel === TargetLevel.SUPERVISOR
     : current === 'Супервизор');
-
-  const practiceTypes = [
-    PracticeLevel.PRACTICE,
-    PracticeLevel.IMPLEMENTING,
-    PracticeLevel.PROGRAMMING,
-  ];
-
-  const [confirmed, unconfirmed, rawDistribution, distributionRecords] = await Promise.all([
-    prisma.supervisionHour.findMany({
-      where: {
-        status: 'CONFIRMED',
-        type: { in: practiceTypes },
-        record: { cycleId: activeCycle.id },
-      },
-      select: { type: true, value: true },
-    }),
-    prisma.supervisionHour.findMany({
-      where: {
-        status: 'UNCONFIRMED',
-        type: { in: practiceTypes },
-        record: { cycleId: activeCycle.id },
-      },
-      select: { type: true, value: true },
-    }),
-    prisma.supervisionDistribution.findUnique({
-      where: { cycleId: activeCycle.id },
-      select: {
-        directIndividual: true,
-        directGroup: true,
-        nonObservingIndividual: true,
-        nonObservingGroup: true,
-      },
-    }),
-    prisma.supervisionRecord.findMany({
-      where: {
-        cycleId: activeCycle.id,
-        hours: {
-          some: {},
-          every: { status: 'CONFIRMED' },
-        },
-      },
-      select: {
-        draftDirectIndividual: true,
-        draftDirectGroup: true,
-        draftNonObservingIndividual: true,
-        draftNonObservingGroup: true,
-      },
-    }),
-  ]);
-
-  const usableAgg = aggregate(confirmed);
-  const pendingAgg = aggregate(unconfirmed);
 
   const { value: bonusPractice, sourceCycleId: bonusSourceCycleId } =
     await getSupervisorBonusPracticeHours(user.userId, activeCycle);
@@ -194,6 +106,7 @@ export async function supervisionSummaryHandler(req: FastifyRequest, reply: Fast
     getCycleSupervisionTotals(activeCycle.id, activeCycle.targetLevel, bonusPractice),
     getCycleMentorshipTotal(activeCycle.id),
   ]);
+  const reqSet = isExperiencedSupervisor ? null : cycleTotals.requirements;
   const practiceCorrection = cycleTotals.adminCorrection;
 
   const usable: SummaryTotals = {
@@ -208,7 +121,7 @@ export async function supervisionSummaryHandler(req: FastifyRequest, reply: Fast
     supervisor: mentorshipTotals.pending,
   };
 
-  const legacyPractice = practiceCorrection ? 0 : usableAgg.legacy;
+  const legacyPractice = practiceCorrection ? 0 : cycleTotals.confirmedBreakdown.legacy;
   const modernPractice = separateLegacyPracticeFromBalance({
     implementing: cycleTotals.practiceImplementingConfirmedRaw,
     programming: cycleTotals.practiceProgrammingConfirmedRaw,
@@ -224,71 +137,17 @@ export async function supervisionSummaryHandler(req: FastifyRequest, reply: Fast
 
   const pendingPracticeBreakdown: PendingPracticeBreakdown = {
     total: cycleTotals.practicePending,
-    legacy: pendingAgg.legacy,
-    implementing: pendingAgg.implementing,
-    programming: pendingAgg.programming,
+    legacy: cycleTotals.pendingBreakdown.legacy,
+    ...separateLegacyPracticeFromBalance(cycleTotals.pendingBreakdown),
   };
 
-  const recordDistribution = practiceCorrection
-    ? cycleTotals.practiceDistributionConfirmed
-    : distributionRecords.reduce<Distribution>(
-        (acc, record) => ({
-          directIndividual: acc.directIndividual + (record.draftDirectIndividual ?? 0),
-          directGroup: acc.directGroup + (record.draftDirectGroup ?? 0),
-          nonObservingIndividual:
-            acc.nonObservingIndividual + (record.draftNonObservingIndividual ?? 0),
-          nonObservingGroup: acc.nonObservingGroup + (record.draftNonObservingGroup ?? 0),
-        }),
-        {
-          directIndividual: 0,
-          directGroup: 0,
-          nonObservingIndividual: 0,
-          nonObservingGroup: 0,
-        },
-      );
-
-  const hasRecordDistribution =
-    recordDistribution.directIndividual > 0 ||
-    recordDistribution.directGroup > 0 ||
-    recordDistribution.nonObservingIndividual > 0 ||
-    recordDistribution.nonObservingGroup > 0;
-
-  const distribution: Distribution | null = practiceCorrection
-    ? roundDistribution(recordDistribution)
-    : hasRecordDistribution || rawDistribution
-      ? roundDistribution({
-          directIndividual:
-            recordDistribution.directIndividual + (rawDistribution?.directIndividual ?? 0),
-          directGroup: recordDistribution.directGroup + (rawDistribution?.directGroup ?? 0),
-          nonObservingIndividual:
-            recordDistribution.nonObservingIndividual +
-            (rawDistribution?.nonObservingIndividual ?? 0),
-          nonObservingGroup:
-            recordDistribution.nonObservingGroup + (rawDistribution?.nonObservingGroup ?? 0),
-        })
-      : null;
+  const confirmedDistribution = cycleTotals.practiceDistributionConfirmed;
+  const distribution = Object.values(confirmedDistribution).some((hours) => hours > 0)
+    ? confirmedDistribution
+    : null;
   const pendingDistribution = roundDistribution(cycleTotals.practiceDistributionPending);
 
-  const directIndividual = distribution?.directIndividual ?? 0;
-  const directGroup = distribution?.directGroup ?? 0;
-  const nonObservingIndividual = distribution?.nonObservingIndividual ?? 0;
-  const nonObservingGroup = distribution?.nonObservingGroup ?? 0;
-
-  const direct = directIndividual + directGroup;
-  const nonObserving = nonObservingIndividual + nonObservingGroup;
-  const distributedTotal = direct + nonObserving;
-
-  const supervisionBreakdown: SupervisionBreakdown = {
-    total: cycleTotals.supervisionConfirmed,
-    direct,
-    nonObserving,
-    directIndividual,
-    directGroup,
-    nonObservingIndividual,
-    nonObservingGroup,
-    distributedTotal,
-    remaining: Math.max(0, cycleTotals.supervisionConfirmed - distributedTotal),
-  };
+  const supervisionBreakdown = cycleTotals.supervisionBreakdown;
 
   if (!reqSet) {
     const mentor = shouldShowMentor ? calcMentor(usable, pending, 24) : null;
@@ -388,24 +247,6 @@ function emptySupervisionBreakdown(): SupervisionBreakdown {
     distributedTotal: 0,
     remaining: 0,
   };
-}
-
-function aggregate(rows: Array<{ type: PracticeLevel; value: number }>): PracticeAgg {
-  const s: PracticeAgg = {
-    legacy: 0,
-    implementing: 0,
-    programming: 0,
-    supervisor: 0,
-  };
-
-  for (const h of rows) {
-    if (h.type === PracticeLevel.PRACTICE) s.legacy += h.value;
-    if (h.type === PracticeLevel.IMPLEMENTING) s.implementing += h.value;
-    if (h.type === PracticeLevel.PROGRAMMING) s.programming += h.value;
-    if (h.type === PracticeLevel.SUPERVISOR) s.supervisor += h.value;
-  }
-
-  return s;
 }
 
 function roundDistribution(distribution: Distribution): Distribution {

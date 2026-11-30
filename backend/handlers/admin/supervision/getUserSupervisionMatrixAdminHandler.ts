@@ -6,7 +6,6 @@ import {
   RecordStatus,
   CycleStatus,
 } from '@prisma/client';
-import { supervisionRequirementsByGroup, calcAutoSupervisionHours } from '../../../utils/supervisionRequirements';
 import { getCycleSupervisionTotals } from '../../../utils/getCycleSupervisionTotals';
 import { getSupervisorBonusPracticeHours } from '../../../utils/getSupervisorBonusPracticeHours';
 import { getCycleMentorshipTotal } from '../../../utils/getCycleMentorshipTotal';
@@ -14,23 +13,12 @@ import { getCycleMentorshipTotal } from '../../../utils/getCycleMentorshipTotal'
 type Level = 'PRACTICE' | 'SUPERVISION' | 'SUPERVISOR';
 const STATUSES: RecordStatus[] = ['CONFIRMED', 'UNCONFIRMED'];
 
-import { targetLevelToGroupName } from '../../../domain/levels';
-
-type RequirementsGroupKey = keyof typeof supervisionRequirementsByGroup;
-
 interface Route extends RouteGenericInterface {
   Params: { userId: string };
 }
 
 type SupervisionSummary = { practice: number; supervision: number; supervisor: number };
 type PracticeAgg = { legacy: number; implementing: number; programming: number; supervisor: number };
-type Distribution = {
-  directIndividual: number;
-  directGroup: number;
-  nonObservingIndividual: number;
-  nonObservingGroup: number;
-};
-
 export async function getUserSupervisionMatrixAdminHandler(req: FastifyRequest<Route>, reply: FastifyReply) {
   const { userId } = req.params;
 
@@ -56,7 +44,7 @@ export async function getUserSupervisionMatrixAdminHandler(req: FastifyRequest<R
   if (!activeCycle) return reply.code(400).send({ error: 'NO_ACTIVE_CYCLE' });
 
   // ===== matrix aggregation (ТОЛЬКО ACTIVE cycle) =====
-  const [grouped, confirmedHours, distributionRecords, legacyDistribution, mentorshipTotals] = await Promise.all([
+  const [grouped, confirmedHours, mentorshipTotals] = await Promise.all([
     prisma.supervisionHour.groupBy({
       by: ['type', 'status'],
       where: {
@@ -72,31 +60,6 @@ export async function getUserSupervisionMatrixAdminHandler(req: FastifyRequest<R
       },
       select: { type: true, value: true },
     }),
-    prisma.supervisionRecord.findMany({
-      where: {
-        userId,
-        cycleId: activeCycle.id,
-        hours: {
-          some: {},
-          every: { status: RecordStatus.CONFIRMED },
-        },
-      },
-      select: {
-        draftDirectIndividual: true,
-        draftDirectGroup: true,
-        draftNonObservingIndividual: true,
-        draftNonObservingGroup: true,
-      },
-    }),
-    prisma.supervisionDistribution.findUnique({
-      where: { cycleId: activeCycle.id },
-      select: {
-        directIndividual: true,
-        directGroup: true,
-        nonObservingIndividual: true,
-        nonObservingGroup: true,
-      },
-    }),
     getCycleMentorshipTotal(activeCycle.id),
   ]);
   const mentorCorrection = mentorshipTotals.adminCorrection;
@@ -108,69 +71,8 @@ export async function getUserSupervisionMatrixAdminHandler(req: FastifyRequest<R
     matrix[lvl][g.status as RecordStatus] = g._sum.value ?? 0;
   }
 
-  // ===== target строго из цикла =====
-  const targetRu: RequirementsGroupKey | null = targetLevelToGroupName(activeCycle.targetLevel) ?? null;
-  const required = targetRu ? supervisionRequirementsByGroup[targetRu] ?? null : null;
-
-  const usableRaw: SupervisionSummary = {
-    practice: matrix.PRACTICE.CONFIRMED,
-    supervision: 0,
-    supervisor: mentorshipTotals.confirmed,
-  };
-  const pendingRaw: SupervisionSummary = {
-    practice: matrix.PRACTICE.UNCONFIRMED,
-    supervision: 0,
-    supervisor: mentorshipTotals.pending,
-  };
-
   const isBasicSupervisor = current === 'Супервизор';
   const confirmedAgg = aggregate(confirmedHours);
-  const recordDistribution = roundDistribution(
-    distributionRecords.reduce<Distribution>(
-      (acc, record) => ({
-        directIndividual: acc.directIndividual + (record.draftDirectIndividual ?? 0),
-        directGroup: acc.directGroup + (record.draftDirectGroup ?? 0),
-        nonObservingIndividual:
-          acc.nonObservingIndividual + (record.draftNonObservingIndividual ?? 0),
-        nonObservingGroup: acc.nonObservingGroup + (record.draftNonObservingGroup ?? 0),
-      }),
-      {
-        directIndividual: 0,
-        directGroup: 0,
-        nonObservingIndividual: 0,
-        nonObservingGroup: 0,
-      },
-    ),
-  );
-  const preCorrectionDistribution = roundDistribution({
-    directIndividual:
-      recordDistribution.directIndividual + (legacyDistribution?.directIndividual ?? 0),
-    directGroup: recordDistribution.directGroup + (legacyDistribution?.directGroup ?? 0),
-    nonObservingIndividual:
-      recordDistribution.nonObservingIndividual +
-      (legacyDistribution?.nonObservingIndividual ?? 0),
-    nonObservingGroup:
-      recordDistribution.nonObservingGroup + (legacyDistribution?.nonObservingGroup ?? 0),
-  });
-
-  // если по каким-то причинам required нет — отдаём только статистику
-  if (!current || !targetRu || !required) {
-    return reply.send({
-      user: short(user),
-      cycle: { id: activeCycle.id, targetLevel: activeCycle.targetLevel, status: CycleStatus.ACTIVE },
-      matrix,
-      summary: {
-        required: null,
-        percent: null,
-        usable: usableRaw,
-        pending: pendingRaw,
-        mentor: isBasicSupervisor ? mentor(usableRaw, pendingRaw) : null,
-        practiceBreakdown: practiceBreakdown(confirmedAgg, 0),
-        supervisionBreakdown: supervisionBreakdown(0, preCorrectionDistribution),
-      },
-    });
-  }
-
   const { value: bonusPractice, sourceCycleId: bonusSourceCycleId } =
     await getSupervisorBonusPracticeHours(userId, activeCycle);
 
@@ -180,6 +82,7 @@ export async function getUserSupervisionMatrixAdminHandler(req: FastifyRequest<R
     bonusPractice,
   );
   const practiceCorrection = cycleTotals.adminCorrection;
+  const required = cycleTotals.requirements;
 
   const usable: SupervisionSummary = {
     practice: cycleTotals.practiceConfirmed,
@@ -236,12 +139,10 @@ export async function getUserSupervisionMatrixAdminHandler(req: FastifyRequest<R
             bonus: round2(bonusPractice),
           }
         : practiceBreakdown(confirmedAgg, bonusPractice),
-      supervisionBreakdown: supervisionBreakdown(
-        usable.supervision,
-        practiceCorrection
-          ? cycleTotals.practiceDistributionConfirmed
-          : preCorrectionDistribution,
-      ),
+      supervisionBreakdown: cycleTotals.supervisionBreakdown,
+      editableDistribution: cycleTotals.editableDistribution,
+      creditedSupervision: cycleTotals.creditedSupervision,
+      correctionRevision: cycleTotals.correctionRevision,
     },
   });
 }
@@ -277,10 +178,6 @@ function matrixEmpty(): Record<Level, Record<RecordStatus, number>> {
   };
 }
 
-function emptySummary(): SupervisionSummary {
-  return { practice: 0, supervision: 0, supervisor: 0 };
-}
-
 function aggregate(rows: Array<{ type: PracticeLevel; value: number }>): PracticeAgg {
   const result: PracticeAgg = { legacy: 0, implementing: 0, programming: 0, supervisor: 0 };
 
@@ -298,15 +195,6 @@ function round2(value: number) {
   return Math.round(value * 100) / 100;
 }
 
-function roundDistribution(distribution: Distribution): Distribution {
-  return {
-    directIndividual: round2(distribution.directIndividual),
-    directGroup: round2(distribution.directGroup),
-    nonObservingIndividual: round2(distribution.nonObservingIndividual),
-    nonObservingGroup: round2(distribution.nonObservingGroup),
-  };
-}
-
 function practiceBreakdown(agg: PracticeAgg, bonus: number) {
   return {
     total: round2(agg.legacy + agg.implementing + agg.programming + bonus),
@@ -314,24 +202,6 @@ function practiceBreakdown(agg: PracticeAgg, bonus: number) {
     implementing: round2(agg.implementing),
     programming: round2(agg.programming),
     bonus: round2(bonus),
-  };
-}
-
-function supervisionBreakdown(total: number, distribution: Distribution) {
-  const direct = round2(distribution.directIndividual + distribution.directGroup);
-  const nonObserving = round2(distribution.nonObservingIndividual + distribution.nonObservingGroup);
-  const distributedTotal = round2(direct + nonObserving);
-
-  return {
-    total: round2(total),
-    direct,
-    nonObserving,
-    directIndividual: distribution.directIndividual,
-    directGroup: distribution.directGroup,
-    nonObservingIndividual: distribution.nonObservingIndividual,
-    nonObservingGroup: distribution.nonObservingGroup,
-    distributedTotal,
-    remaining: Math.max(0, round2(total - distributedTotal)),
   };
 }
 
@@ -343,12 +213,4 @@ function mentor(u: SupervisionSummary, p: SupervisionSummary) {
 
 function short(u: any) {
   return { id: u.id, email: u.email, fullName: u.fullName };
-}
-
-function blank(u: any, matrix: any) {
-  return {
-    user: short(u),
-    matrix,
-    summary: { required: null, percent: null, usable: emptySummary(), pending: emptySummary(), mentor: null },
-  };
 }

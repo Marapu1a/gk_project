@@ -453,6 +453,13 @@ export function HoursOverviewBlock({
         </div>
       </div>
 
+      {(summary.supervisionBreakdown.credited ?? 0) > 0 ? (
+        <p className="mt-4 dashboard-v2-caption text-[#6B7894]">
+          В итог включено {formatNumber(summary.supervisionBreakdown.credited)} ч. супервизии
+          с уровня «Куратор».
+        </p>
+      ) : null}
+
       {undistributedSupervision > 0 ? (
         <p className="mt-4 rounded-[10px] bg-[#FFF3E8] px-3 py-2 text-[13px] font-semibold text-[#8A4B14]">
           Все {formatNumber(totalSupervisionEntitlement)} ч. уже учтены в общем количестве. Из них{' '}

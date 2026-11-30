@@ -165,8 +165,6 @@ export async function updateSupervisionHourHandler(
     return reply.code(400).send({ error: 'Статус уже установлен и не может быть изменён' });
   }
 
-  const reviewedAt = new Date();
-
   let updatedHours;
   try {
     updatedHours = await prisma.$transaction(async (tx) => {
@@ -175,6 +173,7 @@ export async function updateSupervisionHourHandler(
         where: { id: cycleId }, select: { status: true },
       });
       if (activeCycle?.status !== CycleStatus.ACTIVE) throw new Error('HOURS_ALREADY_PROCESSED');
+      const reviewedAt = new Date();
       const changed = await tx.supervisionHour.updateMany({
         where: {
           id: { in: reviewableHours.map((hour) => hour.id) },
@@ -233,7 +232,7 @@ export async function updateSupervisionHourHandler(
       id,
       recordId: existing.recordId,
       status: desiredStatus,
-      reviewedAt,
+      reviewedAt: updatedHours.find((hour) => hour.id === id)?.reviewedAt ?? null,
       rejectedReason: desiredStatus === 'REJECTED' ? rejectedReason : null,
       reviewerId: existing.reviewerId,
       reviewedById: actorId,

@@ -317,6 +317,7 @@ model CertificationCycle {
   startedAt       DateTime  @default(now())
   endedAt         DateTime?
   abandonedReason String?
+  separateCuratorSupervisionCredit Boolean @default(true)
 
   // records live inside cycle
   ceuRecords                  CEURecord[]

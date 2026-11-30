@@ -43,6 +43,8 @@ export type SupervisionDistribution = {
 
 export type SupervisionBreakdown = {
   total: number;
+  credited?: number;
+  excess?: number;
   direct: number;
   nonObserving: number;
   directIndividual: number;

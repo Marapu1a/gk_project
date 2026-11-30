@@ -13,7 +13,7 @@ test('legacy hours participate in the cumulative balance as a neutral 50/50 spli
       { type: PracticeLevel.IMPLEMENTING, _sum: { value: 100 } },
       { type: PracticeLevel.PROGRAMMING, _sum: { value: 50 } },
     ]),
-    { implementing: 350.5, programming: 300.5, total: 651 },
+    { legacy: 501, implementing: 350.5, programming: 300.5, total: 651 },
   );
 });
 
@@ -24,7 +24,7 @@ test('preserves the existing rule that old level rows are not practice hours', (
       { type: PracticeLevel.CURATOR, _sum: { value: 500 } },
       { type: PracticeLevel.PRACTICE, _sum: { value: 100 } },
     ]),
-    { implementing: 50, programming: 50, total: 100 },
+    { legacy: 100, implementing: 50, programming: 50, total: 100 },
   );
 });
 

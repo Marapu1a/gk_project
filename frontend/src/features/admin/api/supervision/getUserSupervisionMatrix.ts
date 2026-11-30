@@ -11,6 +11,14 @@ export type AdminSupervisionSummary = {
   pending: { practice: number; supervision: number; supervisor: number };
   mentor: { total: number; required: number; percent: number; pending: number } | null;
   bonus?: { practice: number; fromCycleId: string | null } | null;
+  creditedSupervision?: number;
+  correctionRevision?: string;
+  editableDistribution?: {
+    directIndividual: number;
+    directGroup: number;
+    nonObservingIndividual: number;
+    nonObservingGroup: number;
+  };
   practiceBreakdown?: {
     total: number;
     legacy: number;

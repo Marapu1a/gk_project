@@ -4,19 +4,16 @@ import { prisma } from '../../../lib/prisma';
 import { z } from 'zod';
 import {
   CycleStatus,
-  CycleType,
   NotificationType,
   PracticeLevel,
   RecordStatus,
-  TargetLevel,
   SupervisionAdminCorrectionKind,
 } from '@prisma/client';
 import {
-  calcAutoRenewalSupervisionHours,
-  calcAutoSupervisionHours,
-  renewalSupervisionRequirementsByGroup,
-  supervisionRequirementsByGroup,
-} from '../../../utils/supervisionRequirements';
+  getCycleSupervisionRequirements,
+  getPracticeSupervisionAllowance,
+} from '../../../domain/supervision/cycleSupervision';
+import { getCycleSupervisionTotals } from '../../../utils/getCycleSupervisionTotals';
 import { logAdminUserAction } from '../../../utils/adminUserActionLog';
 import { getSupervisorBonusPracticeHours } from '../../../utils/getSupervisorBonusPracticeHours';
 import { getCumulativePracticeBalanceError } from '../../../domain/supervision/practiceBalance';
@@ -36,6 +33,7 @@ interface Route extends RouteGenericInterface {
     | { level: IncomingLevel; status: Status; value: number }
     | {
         mode: 'PRACTICE';
+        correctionRevision?: string;
         implementing: number;
         programming: number;
         distribution: {
@@ -66,6 +64,7 @@ const bodySchema = z.union([
   legacyBodySchema,
   z.object({
     mode: z.literal('PRACTICE'),
+    correctionRevision: z.string().length(64).optional(),
     implementing: z.number().min(0),
     programming: z.number().min(0),
     distribution: distributionSchema,
@@ -88,15 +87,6 @@ function normalizeLevel(lvl: IncomingLevel): NormalizedLevel {
 
 function round2(value: number) {
   return Math.round(value * 100) / 100;
-}
-
-import { targetLevelToGroupName as mapTargetLevel } from '../../../domain/levels';
-
-function getRequirements(activeCycle: { targetLevel: TargetLevel; type: CycleType }) {
-  const groupName = mapTargetLevel(activeCycle.targetLevel);
-  return activeCycle.type === CycleType.RENEWAL
-    ? renewalSupervisionRequirementsByGroup[groupName]
-    : supervisionRequirementsByGroup[groupName];
 }
 
 function formatHours(value: number) {
@@ -130,7 +120,7 @@ export async function updateUserSupervisionMatrixAdminHandler(
   // --- активный цикл обязателен (в эпоху циклов правим только внутри него)
   const activeCycle = await prisma.certificationCycle.findFirst({
     where: { userId, status: CycleStatus.ACTIVE },
-    select: { id: true, targetLevel: true, type: true },
+    select: { id: true, targetLevel: true, type: true, separateCuratorSupervisionCredit: true },
   });
   if (!activeCycle) {
     return reply.code(400).send({ error: 'NO_ACTIVE_CYCLE' });
@@ -144,8 +134,7 @@ export async function updateUserSupervisionMatrixAdminHandler(
     const implementing = round2(incoming.implementing);
     const programming = round2(incoming.programming);
     const practiceTotal = round2(implementing + programming);
-    const requirements = getRequirements(activeCycle);
-    const groupName = mapTargetLevel(activeCycle.targetLevel);
+    const requirements = getCycleSupervisionRequirements(activeCycle.targetLevel, activeCycle.type);
     const { value: bonusPractice } = await getSupervisorBonusPracticeHours(userId, activeCycle);
     const bonusImplementing = round2(bonusPractice / 2);
     const practiceRuleError = requirements?.practice
@@ -168,14 +157,12 @@ export async function updateUserSupervisionMatrixAdminHandler(
       });
     }
 
-    const expectedActiveSupervision =
-      activeCycle.type === CycleType.RENEWAL
-        ? calcAutoRenewalSupervisionHours({ groupName, practiceHours: practiceTotal })
-        : calcAutoSupervisionHours({ groupName, practiceHours: practiceTotal });
-    const cappedExpectedActiveSupervision =
-      requirements && requirements.supervision > 0
-        ? Math.min(expectedActiveSupervision, requirements.supervision)
-        : expectedActiveSupervision;
+    const allowance = getPracticeSupervisionAllowance({
+      practice: practiceTotal,
+      bonusPractice,
+      separateCredit: activeCycle.separateCuratorSupervisionCredit,
+      requirements,
+    });
     const distributionPracticeLinkError = getDistributionPracticeLinkError({
       implementing,
       programming,
@@ -185,42 +172,59 @@ export async function updateUserSupervisionMatrixAdminHandler(
       return reply.code(400).send({ error: distributionPracticeLinkError });
     }
     const distributionRuleError = getSupervisionDistributionError({
-      expectedSupervision: cappedExpectedActiveSupervision,
+      expectedSupervision: allowance.editable,
       distribution: incoming.distribution,
+      baseSupervision: allowance.credited,
     });
     if (distributionRuleError) return reply.code(400).send({ error: distributionRuleError });
 
-    await prisma.supervisionAdminCorrection.upsert({
-      where: {
-        cycleId_kind: {
-          cycleId: activeCycle.id,
-          kind: SupervisionAdminCorrectionKind.PRACTICE,
+    const saved = await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${activeCycle.id}))`;
+      const cycle = await tx.certificationCycle.findUnique({
+        where: { id: activeCycle.id }, select: { status: true },
+      });
+      if (cycle?.status !== CycleStatus.ACTIVE) return false;
+      const totals = await getCycleSupervisionTotals(
+        activeCycle.id, activeCycle.targetLevel, bonusPractice, tx,
+      );
+      if (incoming.correctionRevision !== totals.correctionRevision) return false;
+      await tx.supervisionAdminCorrection.upsert({
+        where: {
+          cycleId_kind: {
+            cycleId: activeCycle.id,
+            kind: SupervisionAdminCorrectionKind.PRACTICE,
+          },
         },
-      },
-      create: {
-        userId,
-        cycleId: activeCycle.id,
-        adminId: req.user.userId,
-        kind: SupervisionAdminCorrectionKind.PRACTICE,
-        implementing,
-        programming,
-        directIndividual: incoming.distribution.directIndividual,
-        directGroup: incoming.distribution.directGroup,
-        nonObservingIndividual: incoming.distribution.nonObservingIndividual,
-        nonObservingGroup: incoming.distribution.nonObservingGroup,
-        notifyUser: Boolean(incoming.notifyUser),
-      },
-      update: {
-        adminId: req.user.userId,
-        implementing,
-        programming,
-        directIndividual: incoming.distribution.directIndividual,
-        directGroup: incoming.distribution.directGroup,
-        nonObservingIndividual: incoming.distribution.nonObservingIndividual,
-        nonObservingGroup: incoming.distribution.nonObservingGroup,
-        notifyUser: Boolean(incoming.notifyUser),
-      },
+        create: {
+          userId,
+          cycleId: activeCycle.id,
+          adminId: req.user.userId,
+          kind: SupervisionAdminCorrectionKind.PRACTICE,
+          implementing,
+          programming,
+          directIndividual: incoming.distribution.directIndividual,
+          directGroup: incoming.distribution.directGroup,
+          nonObservingIndividual: incoming.distribution.nonObservingIndividual,
+          nonObservingGroup: incoming.distribution.nonObservingGroup,
+          notifyUser: Boolean(incoming.notifyUser),
+        },
+        update: {
+          adminId: req.user.userId,
+          implementing,
+          programming,
+          directIndividual: incoming.distribution.directIndividual,
+          directGroup: incoming.distribution.directGroup,
+          nonObservingIndividual: incoming.distribution.nonObservingIndividual,
+          nonObservingGroup: incoming.distribution.nonObservingGroup,
+          notifyUser: Boolean(incoming.notifyUser),
+        },
+      });
+      return true;
     });
+    if (!saved) {
+      return reply.code(409).send({ error: 'Данные часов изменились. Обновите страницу и повторите корректировку.' });
+    }
+
 
     await logAdminUserAction({
       userId,
@@ -229,7 +233,7 @@ export async function updateUserSupervisionMatrixAdminHandler(
       details:
         `Полевая практика: ${formatHours(implementing)}; ` +
         `работа с информацией: ${formatHours(programming)}; ` +
-        `супервизия: ${formatHours(cappedExpectedActiveSupervision)}`,
+        `супервизия: ${formatHours(allowance.editable)}`,
     });
 
     if (incoming.notifyUser) {
@@ -248,7 +252,7 @@ export async function updateUserSupervisionMatrixAdminHandler(
       mode: incoming.mode,
       implementing,
       programming,
-      expectedSupervision: cappedExpectedActiveSupervision,
+      expectedSupervision: allowance.editable,
       notified: incoming.notifyUser,
       cycleId: activeCycle.id,
     });
@@ -260,7 +264,7 @@ export async function updateUserSupervisionMatrixAdminHandler(
     }
 
     const value = round2(incoming.value);
-    const requirements = getRequirements(activeCycle);
+    const requirements = getCycleSupervisionRequirements(activeCycle.targetLevel, activeCycle.type);
     const maxValue = requirements?.supervisor ?? 0;
 
     if (maxValue > 0 && value > maxValue) {
@@ -346,7 +350,7 @@ export async function updateUserSupervisionMatrixAdminHandler(
     return reply.code(403).send({ error: 'Часы практики у супервизоров не редактируются агрегатами' });
   }
 
-  const requirements = getRequirements(activeCycle);
+  const requirements = getCycleSupervisionRequirements(activeCycle.targetLevel, activeCycle.type);
   const maxValue =
     level === 'SUPERVISOR' ? (requirements?.supervisor ?? 0) : (requirements?.practice ?? 0);
   if (status === RecordStatus.CONFIRMED && maxValue > 0 && value > maxValue) {

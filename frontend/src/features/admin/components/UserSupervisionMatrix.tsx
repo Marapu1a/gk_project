@@ -68,7 +68,7 @@ export default function UserSupervisionMatrix({ userId, activeGroupName }: Props
     if (!data) return;
 
     const breakdown = data.summary.practiceBreakdown;
-    const distribution = data.summary.supervisionBreakdown;
+    const distribution = data.summary.editableDistribution ?? data.summary.supervisionBreakdown;
     const manualPracticeLimit = Math.max(
       0,
       (data.summary.required?.practice ?? 0) - (breakdown?.bonus ?? data.summary.bonus?.practice ?? 0),
@@ -105,12 +105,8 @@ export default function UserSupervisionMatrix({ userId, activeGroupName }: Props
       requiredPractice: required?.practice,
       requiredSupervision: required?.supervision,
     });
-    const expectedActiveSupervision = calcExpectedSupervision({
-      practice: practiceTotalWithoutBonus,
-      requiredPractice: required?.practice,
-      requiredSupervision: required?.supervision,
-    });
-    const bonusSupervision = round2(Math.max(0, expectedSupervision - expectedActiveSupervision));
+    const bonusSupervision = data?.summary.creditedSupervision ?? 0;
+    const expectedActiveSupervision = round2(Math.max(0, expectedSupervision - bonusSupervision));
 
     const distribution = {
       directIndividual: parseHours(directIndividual),
@@ -139,6 +135,7 @@ export default function UserSupervisionMatrix({ userId, activeGroupName }: Props
     };
   }, [
     data?.summary.bonus?.practice,
+    data?.summary.creditedSupervision,
     data?.summary.practiceBreakdown?.bonus,
     data?.summary.practiceBreakdown?.legacy,
     directGroup,
@@ -172,6 +169,7 @@ export default function UserSupervisionMatrix({ userId, activeGroupName }: Props
     expectedSupervision: values.expectedActiveSupervision,
     distributionTotal: values.distributionTotal,
     groupTotal: values.groupTotal,
+    baseSupervision: values.bonusSupervision,
     distributionRemaining: values.distributionRemaining,
   });
   const distributionAvailability = getDistributionAvailability({
@@ -216,6 +214,7 @@ export default function UserSupervisionMatrix({ userId, activeGroupName }: Props
     try {
       await mutation.mutateAsync({
         mode: 'PRACTICE',
+        correctionRevision: data?.summary.correctionRevision,
         implementing: values.implementingValue,
         programming: values.programmingValue,
         distribution: values.distribution,
@@ -409,7 +408,12 @@ export default function UserSupervisionMatrix({ userId, activeGroupName }: Props
                 .
               </span>
             ) : null}
-            {distributionStatus === 'not-required' ? (
+            {values.distributionRemaining < -0.01 ? (
+              <strong className="text-[var(--color-danger)]">
+                Распределено на {formatNumber(-values.distributionRemaining)} ч. больше расчётного.
+                Проверьте распределение по типам перед сохранением.
+              </strong>
+            ) : distributionStatus === 'not-required' ? (
               'Распределять часы супервизии пока не нужно.'
             ) : distributionStatus === 'complete' ? (
               <>
