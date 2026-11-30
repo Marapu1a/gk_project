@@ -128,6 +128,7 @@ export function AdminCandidateSummaryBlock({
   const latestCertificate = user.latestCertificate;
   const [openTooltipKey, setOpenTooltipKey] = useState<string | null>(null);
   const activeCycleText = resolveProcessLabel(user, activeGroupName);
+  const activeCooperations = user.activeCooperations ?? [];
   const certificateIssueUrl = `/certificate?email=${encodeURIComponent(user.email)}`;
   const { summaryLines, reviewerLines, requiresAttention } = buildAdminCandidateSummary(
     user,
@@ -180,6 +181,30 @@ export function AdminCandidateSummaryBlock({
             <Meta label="Цель сертификации" value={resolveTargetLabel(user)} />
             <Meta label="Последний сертификат" value={latestCertificateText(latestCertificate)} />
             <Meta label="Активная сертификация" value={activeCycleText} wide />
+            <div className="min-w-0 md:col-span-2">
+              <div className="text-[12px] font-semibold text-[#8D96B5]">
+                Текущее сотрудничество
+              </div>
+              {activeCooperations.length > 0 ? (
+                <ul className="mt-0.5 space-y-1 text-[15px] font-extrabold text-[#1F305E]">
+                  {activeCooperations.map(({ id, kind, reviewer }) => (
+                    <li key={id} className="wrap-anywhere">
+                      {kind === 'MENTORSHIP' ? 'Наставник' : 'Супервизор'}{' · '}
+                      <Link
+                        to={`/admin/users/${reviewer.id}`}
+                        className="hover:underline focus-visible:underline"
+                      >
+                        {reviewer.fullName || reviewer.email}
+                      </Link>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <div className="mt-0.5 text-[15px] font-extrabold text-[#1F305E]">
+                  Пока ни с кем не сотрудничает
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="mt-4 flex flex-wrap justify-end gap-3 border-t border-white/70 pt-4">

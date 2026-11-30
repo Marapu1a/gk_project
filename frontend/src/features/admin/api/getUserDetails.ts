@@ -110,6 +110,12 @@ export async function getUserDetails(id: string) {
 
     groups: { id: string; name: string; rank: number }[];
 
+    activeCooperations?: {
+      id: string;
+      kind: 'SUPERVISION' | 'MENTORSHIP';
+      reviewer: { id: string; fullName: string; email: string };
+    }[];
+
     reviewerCandidateRelations: {
       id: string;
       kind: 'SUPERVISION' | 'MENTORSHIP';

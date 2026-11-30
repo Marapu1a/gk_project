@@ -1,3 +1,4 @@
+import { getCancelledRequestLabel } from '../model/cancelledRequestLabel';
 import { useMemo, useState } from 'react';
 import { useSupervisionRecordHistory } from '../hooks/useSupervisionRecordHistory';
 import type { SupervisionRecordHistoryItem } from '../api/getSupervisionRecordHistory';
@@ -51,7 +52,7 @@ function statusLabel(record: SupervisionRecordHistoryItem, mode: HistoryMode = '
   }
 
   if (record.status === 'REJECTED') {
-    return record.rejectedReason?.includes('сотрудничество завершено') ? 'Отменено при завершении сотрудничества' : 'Отклонено';
+    return getCancelledRequestLabel(record.rejectedReason) ?? 'Отклонено';
   }
 
   if (record.status === 'SPENT') {

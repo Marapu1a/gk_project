@@ -15,6 +15,7 @@ import { ensureCertificatePreview } from '../../utils/certificatePreview';
 import { reportOperationalFailure } from '../../lib/errorMonitoring';
 import { getCertificateWarnings } from '../../utils/certificateWarnings';
 import { finishCooperation } from '../../domain/supervision/finishCooperation';
+import { cancelCompletedCycleRequests } from '../../domain/supervision/cancelCompletedCycleRequests';
 
 interface IssueCertificateRoute extends RouteGenericInterface {
   Body: {
@@ -242,6 +243,7 @@ export async function issueCertificateHandler(
         select: { id: true, reviewerId: true, candidateId: true, cycleId: true, kind: true },
       });
       const endedAt = new Date();
+      await cancelCompletedCycleRequests(tx, activeCycle.id, endedAt);
       for (const relation of openCooperations) {
         await finishCooperation(tx, relation, {
           endedById: null,

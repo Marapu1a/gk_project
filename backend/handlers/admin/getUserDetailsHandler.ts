@@ -99,6 +99,21 @@ export async function getUserFullDetailsHandler(req: FastifyRequest, reply: Fast
 
       groups: { select: { group: { select: { id: true, name: true, rank: true } } } },
 
+      candidateReviewerRelations: {
+        where: {
+          status: 'ACCEPTED',
+          endedAt: null,
+          cycle: { status: 'ACTIVE' },
+          reviewer: { archivedAt: null },
+        },
+        orderBy: { createdAt: 'desc' },
+        select: {
+          id: true,
+          kind: true,
+          cycleId: true,
+          reviewer: { select: { id: true, fullName: true, email: true } },
+        },
+      },
       reviewerCandidateRelations: {
         where: {
           cycle: { status: 'ACTIVE' },
@@ -277,6 +292,10 @@ export async function getUserFullDetailsHandler(req: FastifyRequest, reply: Fast
   }));
 
   const activeCycle = user.cycles[0] ?? null;
+  const { candidateReviewerRelations, ...userDetails } = user;
+  const activeCooperations = candidateReviewerRelations
+    .filter(({ cycleId }) => cycleId === activeCycle?.id)
+    .map(({ id, kind, reviewer }) => ({ id, kind, reviewer }));
   const activeCycleExamApplication =
     user.examApplications.find((app) => app.cycleId && app.cycleId === activeCycle?.id) ??
     user.examApplications.find((app) => !app.cycleId) ??
@@ -305,7 +324,8 @@ export async function getUserFullDetailsHandler(req: FastifyRequest, reply: Fast
   ]);
 
   return reply.send({
-    ...user,
+    ...userDetails,
+    activeCooperations,
     documentReviewRequests: user.documentReviewRequests.map(withResolvedDocumentReviewRequestStatus),
     groups,
     supervisionRecords,

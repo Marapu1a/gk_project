@@ -1,3 +1,4 @@
+import { getCancelledRequestLabel } from '../../model/cancelledRequestLabel';
 import { useState } from 'react';
 import { toast } from 'sonner';
 import { useUpdateHourStatus } from '../../hooks/useUpdateHourStatus';
@@ -74,9 +75,10 @@ export function CandidateRequestDetailsModal({
   const [rejectedReason, setRejectedReason] = useState('');
 
   const isPending = !!request.actionHourId;
-  const statusText = request.status === 'REJECTED' && request.rejectedReason?.includes('сотрудничество завершено')
-    ? 'Заявка отменена'
-    : STATUS_LABELS[request.status];
+  const cancellation = request.status === 'REJECTED'
+    ? getCancelledRequestLabel(request.rejectedReason)
+    : null;
+  const statusText = cancellation ?? STATUS_LABELS[request.status];
   const reviewer = request.hours.find((hour) => hour.reviewer)?.reviewer ?? null;
   const reviewedBy = request.hours.find((hour) => hour.reviewedBy)?.reviewedBy ?? null;
   const adminReviewNote =
