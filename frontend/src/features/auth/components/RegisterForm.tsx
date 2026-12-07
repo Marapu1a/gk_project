@@ -316,15 +316,22 @@ export function RegisterForm() {
             />
           </AuthField>
 
-          <AuthField label="Email" required error={form.formState.errors.email?.message}>
-            <input
-              type="email"
-              className="input-design h-[32px]"
-              disabled={disabled}
-              aria-invalid={!!form.formState.errors.email}
-              {...form.register('email')}
-            />
-          </AuthField>
+          <div className="min-w-0">
+            <AuthField label="Email" required error={form.formState.errors.email?.message}>
+              <input
+                type="email"
+                className="input-design h-[32px]"
+                disabled={disabled}
+                aria-invalid={!!form.formState.errors.email}
+                aria-describedby="registration-email-recommendation"
+                {...form.register('email')}
+              />
+            </AuthField>
+            <p id="registration-email-recommendation" className="mt-1 text-[13px] leading-5 text-[#6B7894]">
+              Рекомендуем указать тот же электронный адрес, что и при регистрации на сайте IBAO,
+              чтобы избежать расхождений в данных
+            </p>
+          </div>
 
           <AuthField label="Телефон" required error={form.formState.errors.phone?.message}>
             <Controller
